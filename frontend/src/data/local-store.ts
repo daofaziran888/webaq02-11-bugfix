@@ -8,31 +8,52 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
-function readStorage(): Record<string, EntryRow[]> {
-  const fallback = clone(SEED_ROWS)
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return fallback
-  }
-  const raw = window.localStorage.getItem(STORAGE_KEY)
-  if (!raw) {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
-    return fallback
-  }
+function fallbackRows(): Record<string, EntryRow[]> {
+  return clone(SEED_ROWS)
+}
+
+function parseRows(raw: string): Record<string, EntryRow[]> | null {
   try {
     const parsed = JSON.parse(raw) as Record<string, EntryRow[]>
-    return { ...fallback, ...parsed }
+    return { ...fallbackRows(), ...parsed }
   } catch {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
-    return fallback
+    return null
   }
 }
 
+// 缓存之外记住最后一次从 localStorage 读到的原文：另一个页面撤回控制点后，
+// 本页下一次读取会看到原文变化，立即换用新数据，而不是一直用打开页面时的旧快照。
 let cache: Record<string, EntryRow[]> | null = null
+let cacheRaw: string | null = null
 
 export function allRows(): Record<string, EntryRow[]> {
-  if (cache === null) {
-    cache = readStorage()
+  if (typeof window === 'undefined' || !window.localStorage) {
+    if (cache === null) cache = fallbackRows()
+    return cache
   }
+
+  const raw = window.localStorage.getItem(STORAGE_KEY)
+  if (cache !== null && raw === cacheRaw) {
+    return cache
+  }
+
+  if (!raw) {
+    cache = fallbackRows()
+    cacheRaw = JSON.stringify(cache)
+    window.localStorage.setItem(STORAGE_KEY, cacheRaw)
+    return cache
+  }
+
+  const parsed = parseRows(raw)
+  if (!parsed) {
+    cache = fallbackRows()
+    cacheRaw = JSON.stringify(cache)
+    window.localStorage.setItem(STORAGE_KEY, cacheRaw)
+    return cache
+  }
+
+  cache = parsed
+  cacheRaw = raw
   return cache
 }
 
@@ -43,8 +64,9 @@ export function listRows(key: string): EntryRow[] {
 export function saveRows(key: string, rows: EntryRow[]): void {
   const next = { ...allRows(), [key]: rows }
   cache = next
+  cacheRaw = JSON.stringify(next)
   if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+    window.localStorage.setItem(STORAGE_KEY, cacheRaw)
   }
 }
 

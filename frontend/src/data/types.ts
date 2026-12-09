@@ -5,7 +5,11 @@ export type EntryRow = {
   status: string
   pending: boolean
   abnormal: boolean
-  [field: string]: string | number | boolean
+  /** 水准观测的观测凭据流转（仅 leveling 使用，由领域逻辑维护） */
+  凭据状态?: string
+  /** 水准观测的观测区段与凭据说明（仅 leveling 使用） */
+  观测凭据?: string
+  [field: string]: string | number | boolean | undefined
 }
 
 export type ModuleMeta = {

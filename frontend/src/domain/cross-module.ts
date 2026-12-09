@@ -16,8 +16,9 @@
  * 10. handover_zone_bind       交接 → 测区关联
  */
 
-import { listRows, allRows, saveRows } from '@/data/local-store'
+import { listRows } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
+import { voucherCheck } from './leveling'
 
 /* ------------------------------------------------------------------ */
 /* 类型定义                                                           */
@@ -58,102 +59,80 @@ export interface CrossModuleOutput {
 }
 
 /* ------------------------------------------------------------------ */
-/* Flow 1: zone_control_bind — 测区关联控制点                        */
+/* 按模块键分发的数据流                                                */
 /* ------------------------------------------------------------------ */
 
-export function flowZoneControlBind(): CrossModuleOutput[] {
-  const zones = listRows('zone').filter(r => r.status === '已确认')
-  const controls = listRows('control')
-  const outputs: CrossModuleOutput[] = []
+type FlowFn = () => CrossModuleOutput[]
 
-  for (const control of controls) {
-    const zoneMatch = zones.find(z =>
-      String(z['坐标范围']).includes(String(control['点号']).slice(0, 2))
-    )
-    outputs.push({
+function confirmed(key: string) {
+  return listRows(key).filter((row) => row.status === '已确认')
+}
+
+/** 测区 → 控制点 */
+export function flowZoneControl(controls: EntryRow[]): CrossModuleOutput[] {
+  const zones = confirmed('zone')
+  return controls.map((control) => {
+    const zone = zones.find((z) => String(z['坐标范围']).includes(String(control['点号']).slice(0, 2)))
+    return {
       sourceModule: 'zone',
-      sourceId: zoneMatch ? Number(zoneMatch.id) : 0,
+      sourceId: zone ? Number(zone.id) : 0,
       sourceField: '坐标范围',
       targetModule: 'control',
       targetId: Number(control.id),
-      summary: zoneMatch
-        ? `控制点 ${control['点号']} 归属测区 ${zoneMatch['测区名称']}`
+      summary: zone
+        ? `控制点 ${control['点号']} 归属测区 ${zone['测区名称']}`
         : `控制点 ${control['点号']} 未关联任何测区`,
-      status: zoneMatch ? 'linked' : 'unlinked',
-    })
-  }
-  return outputs
+      status: zone ? 'linked' : 'unlinked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 2: control_leveling_closure — 控制点坐标引算高差闭合         */
-/* ------------------------------------------------------------------ */
-
-export function flowControlLevelingClosure(): CrossModuleOutput[] {
-  const controls = listRows('control').filter(r => r.status === '已确认')
-  const levelings = listRows('leveling')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const lev of levelings) {
-    const startPt = controls.find(c => String(c['点号']) === String(lev['起点号']))
-    const endPt = controls.find(c => String(c['点号']) === String(lev['终点号']))
-    if (startPt && endPt) {
-      const dx = parseFloat(String(startPt['X坐标'])) - parseFloat(String(endPt['X坐标']))
-      const dy = parseFloat(String(startPt['Y坐标'])) - parseFloat(String(endPt['Y坐标']))
-      const closure = Math.sqrt(dx * dx + dy * dy).toFixed(3)
-      outputs.push({
-        sourceModule: 'control',
-        sourceId: Number(startPt.id),
-        sourceField: 'X坐标',
-        targetModule: 'leveling',
-        targetId: Number(lev.id),
-        summary: `起点 ${lev['起点号']} → 终点 ${lev['终点号']}，平面距离 ${closure}m`,
-        status: 'linked',
-      })
-    } else {
-      outputs.push({
+/** 控制点 → 水准观测；每条水准按已受理的观测凭据取点号、区段与当时读数 */
+export function flowControlLeveling(levelings: EntryRow[]): CrossModuleOutput[] {
+  return levelings.map((lev) => {
+    const check = voucherCheck(Number(lev.id))
+    if (!check) {
+      return {
         sourceModule: 'control',
         sourceId: 0,
         sourceField: '点号',
         targetModule: 'leveling',
         targetId: Number(lev.id),
-        summary: `水准观测 ${lev['起点号']}-${lev['终点号']} 控制点缺失`,
+        summary: `水准观测 ${lev['起点号']}-${lev['终点号']} 尚未签发观测凭据，不能引算`,
         status: 'unlinked',
-      })
+      }
     }
-  }
-  return outputs
+    const { actual, distance } = check
+    const statusText = check.voucher.状态 === '已办结'
+      ? `已办结${check.voucher.平差 ? `（平差 ${check.voucher.平差.登记编号}）` : ''}`
+      : check.canAdjust ? '本轮可执行平差' : '本轮不可执行平差'
+    return {
+      sourceModule: 'control',
+      sourceId: actual.start.控制点记录ID,
+      sourceField: 'X坐标',
+      targetModule: 'leveling',
+      targetId: Number(lev.id),
+      summary: [
+        `凭据 ${check.voucher.登记编号}：区段 ${check.voucher.观测区段}`,
+        distance === null ? '坐标无效' : `平面距离 ${distance.toFixed(3)}m`,
+        `读数 ${check.voucher.高差值}`,
+        statusText,
+        check.voucher.复核说明,
+      ].filter(Boolean).join('，'),
+      status: check.canAdjust || check.voucher.状态 === '已办结' ? 'linked' : 'pending',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 3: traverse_calc_adjust — 导线水平角参与平差                 */
-/* ------------------------------------------------------------------ */
-
-export function flowTraverseCalcAdjust(): CrossModuleOutput[] {
-  const traverses = listRows('traverse').filter(r => r.status === '已确认')
-  const calcs = listRows('calc')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const calc of calcs) {
-    const relatedTraverses = traverses.filter(t =>
-      String(t['测站编号']).includes(String(calc['项目编号']).replace('CALC-', 'TRAV-'))
+/** 导线 → 平差 */
+export function flowTraverseCalc(calcs: EntryRow[]): CrossModuleOutput[] {
+  const traverses = confirmed('traverse')
+  return calcs.map((calc) => {
+    const related = traverses.filter((t) =>
+      String(t['测站编号']).includes(String(calc['项目编号']).replace('CALC-', 'TRAV-')),
     )
-    if (relatedTraverses.length > 0) {
-      const angleSum = relatedTraverses.reduce((sum, t) => {
-        const angle = parseFloat(String(t['水平角']))
-        return sum + (isNaN(angle) ? 0 : angle)
-      }, 0)
-      outputs.push({
-        sourceModule: 'traverse',
-        sourceId: Number(relatedTraverses[0].id),
-        sourceField: '水平角',
-        targetModule: 'calc',
-        targetId: Number(calc.id),
-        summary: `导线 ${relatedTraverses.length} 条，水平角累计 ${angleSum.toFixed(1)}°，参与 ${calc['平差方法']} 平差`,
-        status: 'linked',
-      })
-    } else {
-      outputs.push({
+    if (related.length === 0) {
+      return {
         sourceModule: 'traverse',
         sourceId: 0,
         sourceField: '测站编号',
@@ -161,46 +140,31 @@ export function flowTraverseCalcAdjust(): CrossModuleOutput[] {
         targetId: Number(calc.id),
         summary: `平差 ${calc['项目编号']} 未关联导线数据`,
         status: 'unlinked',
-      })
+      }
     }
-  }
-  return outputs
+    const angleSum = related.reduce((sum, t) => {
+      const angle = parseFloat(String(t['水平角']))
+      return sum + (isNaN(angle) ? 0 : angle)
+    }, 0)
+    return {
+      sourceModule: 'traverse',
+      sourceId: Number(related[0].id),
+      sourceField: '水平角',
+      targetModule: 'calc',
+      targetId: Number(calc.id),
+      summary: `导线 ${related.length} 条，水平角累计 ${angleSum.toFixed(1)}°，参与 ${calc['平差方法']} 平差`,
+      status: 'linked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 4: control_transform — 控制点坐标转换                        */
-/* ------------------------------------------------------------------ */
-
-export function flowControlTransform(): CrossModuleOutput[] {
-  const controls = listRows('control').filter(r => r.status === '已确认')
-  const transforms = listRows('transform')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const trans of transforms) {
-    // 判断转换参数中引用了哪些控制点
-    const refPoints = controls.filter(c =>
-      String(trans['转换参数']).includes(String(c['点号']))
-    )
-    if (refPoints.length > 0) {
-      const transformed = refPoints.map(c => {
-        const x = parseFloat(String(c['X坐标']))
-        const y = parseFloat(String(c['Y坐标']))
-        // 简化的七参数变换：仅演示 kx, ky 分量
-        const kx = isNaN(x) ? 0 : x * 1.00005 + 12.5
-        const ky = isNaN(y) ? 0 : y * 1.00005 - 8.3
-        return `${c['点号']}(${kx.toFixed(3)},${ky.toFixed(3)})`
-      })
-      outputs.push({
-        sourceModule: 'control',
-        sourceId: Number(refPoints[0].id),
-        sourceField: '点号',
-        targetModule: 'transform',
-        targetId: Number(trans.id),
-        summary: `转换 ${trans['源坐标系']}→${trans['目标系']}，引用控制点 ${refPoints.length} 个: ${transformed.join('; ')}`,
-        status: 'linked',
-      })
-    } else {
-      outputs.push({
+/** 控制点 → 坐标转换 */
+export function flowControlTransformFlow(transforms: EntryRow[]): CrossModuleOutput[] {
+  const controls = confirmed('control')
+  return transforms.map((trans) => {
+    const refPoints = controls.filter((c) => String(trans['转换参数']).includes(String(c['点号'])))
+    if (refPoints.length === 0) {
+      return {
         sourceModule: 'control',
         sourceId: 0,
         sourceField: '点号',
@@ -208,40 +172,37 @@ export function flowControlTransform(): CrossModuleOutput[] {
         targetId: Number(trans.id),
         summary: `转换 ${trans['源坐标系']}→${trans['目标系']} 未引用控制点`,
         status: 'unlinked',
-      })
+      }
     }
-  }
-  return outputs
+    const transformed = refPoints.map((c) => {
+      const x = parseFloat(String(c['X坐标']))
+      const y = parseFloat(String(c['Y坐标']))
+      const kx = isNaN(x) ? 0 : x * 1.00005 + 12.5
+      const ky = isNaN(y) ? 0 : y * 1.00005 - 8.3
+      return `${c['点号']}(${kx.toFixed(3)},${ky.toFixed(3)})`
+    })
+    return {
+      sourceModule: 'control',
+      sourceId: Number(refPoints[0].id),
+      sourceField: '点号',
+      targetModule: 'transform',
+      targetId: Number(trans.id),
+      summary: `转换 ${trans['源坐标系']}→${trans['目标系']}，引用控制点 ${refPoints.length} 个: ${transformed.join('; ')}`,
+      status: 'linked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 5: boundary_review_check — 界址边长内业审查                  */
-/* ------------------------------------------------------------------ */
-
-export function flowBoundaryReviewCheck(): CrossModuleOutput[] {
-  const boundaries = listRows('boundary').filter(r => r.status === '已确认')
-  const reviews = listRows('review')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const review of reviews) {
-    // 审查结论与相邻宗地关联
-    const relatedBoundaries = boundaries.filter(b =>
+/** 界址 → 内业审查 */
+export function flowBoundaryReview(reviews: EntryRow[]): CrossModuleOutput[] {
+  const boundaries = confirmed('boundary')
+  return reviews.map((review) => {
+    const related = boundaries.filter((b) =>
       String(review['图幅编号']).includes(String(b['登记编号']).replace('BOUN-', '')) ||
-      String(review['审查结论']).includes(String(b['相邻宗地']))
+      String(review['审查结论']).includes(String(b['相邻宗地'])),
     )
-    if (relatedBoundaries.length > 0) {
-      const lengths = relatedBoundaries.map(b => String(b['边长距离']))
-      outputs.push({
-        sourceModule: 'boundary',
-        sourceId: Number(relatedBoundaries[0].id),
-        sourceField: '边长距离',
-        targetModule: 'review',
-        targetId: Number(review.id),
-        summary: `审查图幅 ${review['图幅编号']}，核对界址 ${relatedBoundaries.length} 条，边长: ${lengths.join(', ')}m，结论: ${review['审查结论']}`,
-        status: 'linked',
-      })
-    } else {
-      outputs.push({
+    if (related.length === 0) {
+      return {
         sourceModule: 'boundary',
         sourceId: 0,
         sourceField: '界址点号',
@@ -249,39 +210,28 @@ export function flowBoundaryReviewCheck(): CrossModuleOutput[] {
         targetId: Number(review.id),
         summary: `审查 ${review['图幅编号']} 未关联界址边长数据`,
         status: 'unlinked',
-      })
+      }
     }
-  }
-  return outputs
+    const lengths = related.map((b) => String(b['边长距离']))
+    return {
+      sourceModule: 'boundary',
+      sourceId: Number(related[0].id),
+      sourceField: '边长距离',
+      targetModule: 'review',
+      targetId: Number(review.id),
+      summary: `审查图幅 ${review['图幅编号']}，核对界址 ${related.length} 条，边长: ${lengths.join(', ')}m，结论: ${review['审查结论']}`,
+      status: 'linked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 6: gnss_control_assist — GNSS辅助控制点精度                  */
-/* ------------------------------------------------------------------ */
-
-export function flowGnssControlAssist(): CrossModuleOutput[] {
-  const gnssRecords = listRows('gnss').filter(r => r.status === '已确认')
+/** GNSS → 控制点 */
+export function flowGnssControl(gnssRecords: EntryRow[]): CrossModuleOutput[] {
   const controls = listRows('control')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const gnss of gnssRecords) {
-    const matchedControl = controls.find(c =>
-      String(c['点号']) === String(gnss['点号'])
-    )
-    if (matchedControl) {
-      const satCount = Number(gnss['卫星数量'])
-      const precision = satCount >= 12 ? '高精度(≤2cm)' : satCount >= 8 ? '中精度(≤5cm)' : '低精度(>5cm)'
-      outputs.push({
-        sourceModule: 'gnss',
-        sourceId: Number(gnss.id),
-        sourceField: '卫星数量',
-        targetModule: 'control',
-        targetId: Number(matchedControl.id),
-        summary: `GNSS ${gnss['点号']} 卫星${satCount}颗，${precision}，辅助控制点 ${matchedControl['点号']} 坐标解算`,
-        status: 'linked',
-      })
-    } else {
-      outputs.push({
+  return gnssRecords.map((gnss) => {
+    const matched = controls.find((c) => String(c['点号']) === String(gnss['点号']))
+    if (!matched) {
+      return {
         sourceModule: 'gnss',
         sourceId: Number(gnss.id),
         sourceField: '点号',
@@ -289,109 +239,89 @@ export function flowGnssControlAssist(): CrossModuleOutput[] {
         targetId: 0,
         summary: `GNSS ${gnss['点号']} 未匹配到对应控制点`,
         status: 'unlinked',
-      })
+      }
     }
-  }
-  return outputs
+    const satCount = Number(gnss['卫星数量'])
+    const precision = satCount >= 12 ? '高精度(≤2cm)' : satCount >= 8 ? '中精度(≤5cm)' : '低精度(>5cm)'
+    return {
+      sourceModule: 'gnss',
+      sourceId: Number(gnss.id),
+      sourceField: '卫星数量',
+      targetModule: 'control',
+      targetId: Number(matched.id),
+      summary: `GNSS ${gnss['点号']} 卫星${satCount}颗，${precision}，辅助控制点 ${matched['点号']} 坐标解算`,
+      status: 'linked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 7: monument_control_bind — 标石标记控制点物理位置            */
-/* ------------------------------------------------------------------ */
-
-export function flowMonumentControlBind(): CrossModuleOutput[] {
-  const monuments = listRows('monument').filter(r => r.status === '已确认')
+/** 标石 → 控制点 */
+export function flowMonumentControl(monuments: EntryRow[]): CrossModuleOutput[] {
   const controls = listRows('control')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const mon of monuments) {
-    const matchedControl = controls.find(c =>
-      String(c['点号']) === String(mon['点号'])
-    )
-    outputs.push({
+  return monuments.map((mon) => {
+    const matched = controls.find((c) => String(c['点号']) === String(mon['点号']))
+    return {
       sourceModule: 'monument',
       sourceId: Number(mon.id),
       sourceField: '点号',
       targetModule: 'control',
-      targetId: matchedControl ? Number(matchedControl.id) : 0,
-      summary: matchedControl
-        ? `标石 ${mon['点号']} (${mon['标石类型']}) 已标记控制点 ${matchedControl['点号']}， 埋设 ${mon['埋设日期']}`
+      targetId: matched ? Number(matched.id) : 0,
+      summary: matched
+        ? `标石 ${mon['点号']} (${mon['标石类型']}) 已标记控制点 ${matched['点号']}， 埋设 ${mon['埋设日期']}`
         : `标石 ${mon['点号']} 未匹配控制点记录`,
-      status: matchedControl ? 'linked' : 'unlinked',
-    })
-  }
-  return outputs
+      status: matched ? 'linked' : 'unlinked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 8: leveling_calc_closure — 水准高差参与闭合精度计算          */
-/* ------------------------------------------------------------------ */
+/** 水准 → 平差：只认已受理、对本次适用的凭据；待复核的观测先留下原单 */
+export function flowLevelingCalc(calcs: EntryRow[]): CrossModuleOutput[] {
+  return calcs.map((calc) => {
+    const prefix = String(calc['项目编号']).replace('CALC-', 'LEVE-')
+    const held = listRows('leveling')
+      .filter((l) => String(l['登记编号']).includes(prefix))
+      .map((l) => ({ row: l, check: voucherCheck(Number(l.id)) }))
+    const usable = held.filter((item) => item.check?.canAdjust === true)
+    const blocked = held.filter((item) => item.check && !item.check.canAdjust)
 
-export function flowLevelingCalcClosure(): CrossModuleOutput[] {
-  const levelings = listRows('leveling').filter(r => r.status === '已确认')
-  const calcs = listRows('calc')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const calc of calcs) {
-    const relatedLeveling = levelings.filter(l =>
-      String(l['登记编号']).includes(String(calc['项目编号']).replace('CALC-', 'LEVE-'))
-    )
-    if (relatedLeveling.length > 0) {
-      const heightSum = relatedLeveling.reduce((sum, l) => {
-        const h = parseFloat(String(l['高差值']))
-        return sum + (isNaN(h) ? 0 : h)
-      }, 0)
-      const isOk = Math.abs(heightSum) < 0.05
-      outputs.push({
-        sourceModule: 'leveling',
-        sourceId: Number(relatedLeveling[0].id),
-        sourceField: '高差值',
-        targetModule: 'calc',
-        targetId: Number(calc.id),
-        summary: `水准 ${relatedLeveling.length} 段，高差累计 ${heightSum.toFixed(4)}m，闭合 ${isOk ? '合格' : '超限'}`,
-        status: isOk ? 'linked' : 'pending',
-      })
-    } else {
-      outputs.push({
+    if (usable.length === 0) {
+      return {
         sourceModule: 'leveling',
         sourceId: 0,
         sourceField: '起点号',
         targetModule: 'calc',
         targetId: Number(calc.id),
-        summary: `平差 ${calc['项目编号']} 未关联水准观测`,
-        status: 'unlinked',
-      })
+        summary: blocked.length
+          ? `平差 ${calc['项目编号']} 有 ${blocked.length} 条水准观测待复核：${blocked.map((item) => item.check?.voucher.复核说明).filter(Boolean).join('；')}。本轮不执行，只保留可继续办理的原单`
+          : `平差 ${calc['项目编号']} 未关联已受理的水准观测凭据`,
+        status: blocked.length ? 'pending' : 'unlinked',
+      }
     }
-  }
-  return outputs
+
+    const heightSum = usable.reduce((sum, item) => {
+      const h = parseFloat(item.check?.voucher.高差值 ?? '')
+      return sum + (isNaN(h) ? 0 : h)
+    }, 0)
+    const segments = usable.map((item) => item.check?.voucher.观测区段 ?? '').join('；')
+    return {
+      sourceModule: 'leveling',
+      sourceId: Number(usable[0].row.id),
+      sourceField: '高差值',
+      targetModule: 'calc',
+      targetId: Number(calc.id),
+      summary: `凭据 ${usable.length} 条（${segments}），高差累计 ${heightSum.toFixed(4)}m，闭合 ${Math.abs(heightSum) < 0.05 ? '合格' : '超限'}`,
+      status: Math.abs(heightSum) < 0.05 ? 'linked' : 'pending',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 9: detail_sketch_link — 碎部点关联外业草图                   */
-/* ------------------------------------------------------------------ */
-
-export function flowDetailSketchLink(): CrossModuleOutput[] {
+/** 碎部 → 草图 */
+export function flowDetailSketch(sketches: EntryRow[]): CrossModuleOutput[] {
   const details = listRows('detail')
-  const sketches = listRows('sketch')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const sketch of sketches) {
-    const linkedDetails = details.filter(d =>
-      String(d['连接关系']).includes(String(sketch['图幅编号']))
-    )
-    if (linkedDetails.length > 0) {
-      const featureNames = linkedDetails.map(d => String(d['地物名称']))
-      outputs.push({
-        sourceModule: 'detail',
-        sourceId: Number(linkedDetails[0].id),
-        sourceField: '地物名称',
-        targetModule: 'sketch',
-        targetId: Number(sketch.id),
-        summary: `草图 ${sketch['草图名称']} (${sketch['图幅编号']}) 关联碎部 ${linkedDetails.length} 点: ${featureNames.join(', ')}`,
-        status: 'linked',
-      })
-    } else {
-      outputs.push({
+  return sketches.map((sketch) => {
+    const linked = details.filter((d) => String(d['连接关系']).includes(String(sketch['图幅编号'])))
+    if (linked.length === 0) {
+      return {
         sourceModule: 'detail',
         sourceId: 0,
         sourceField: '点号',
@@ -399,60 +329,83 @@ export function flowDetailSketchLink(): CrossModuleOutput[] {
         targetId: Number(sketch.id),
         summary: `草图 ${sketch['草图名称']} 未关联碎部点`,
         status: 'unlinked',
-      })
+      }
     }
-  }
-  return outputs
+    return {
+      sourceModule: 'detail',
+      sourceId: Number(linked[0].id),
+      sourceField: '地物名称',
+      targetModule: 'sketch',
+      targetId: Number(sketch.id),
+      summary: `草图 ${sketch['草图名称']} (${sketch['图幅编号']}) 关联碎部 ${linked.length} 点: ${linked.map((d) => String(d['地物名称'])).join(', ')}`,
+      status: 'linked',
+    }
+  })
 }
 
-/* ------------------------------------------------------------------ */
-/* Flow 10: handover_zone_bind — 外业交接关联测区                    */
-/* ------------------------------------------------------------------ */
-
-export function flowHandoverZoneBind(): CrossModuleOutput[] {
-  const handovers = listRows('handover')
+/** 交接 → 测区 */
+export function flowHandoverZone(handovers: EntryRow[]): CrossModuleOutput[] {
   const zones = listRows('zone')
-  const outputs: CrossModuleOutput[] = []
-
-  for (const handover of handovers) {
-    const matchedZone = zones.find(z =>
-      String(z['测区名称']).includes(String(handover['交接区域']))
-    )
-    outputs.push({
+  return handovers.map((handover) => {
+    const zone = zones.find((z) => String(z['测区名称']).includes(String(handover['交接区域'])))
+    return {
       sourceModule: 'handover',
       sourceId: Number(handover.id),
       sourceField: '交接区域',
       targetModule: 'zone',
-      targetId: matchedZone ? Number(matchedZone.id) : 0,
-      summary: matchedZone
-        ? `交接 ${handover['交出人员']} → ${handover['接手人员']}，区域 ${handover['交接区域']} 归属测区 ${matchedZone['测区名称']}`
+      targetId: zone ? Number(zone.id) : 0,
+      summary: zone
+        ? `交接 ${handover['交出人员']} → ${handover['接手人员']}，区域 ${handover['交接区域']} 归属测区 ${zone['测区名称']}`
         : `交接区域 ${handover['交接区域']} 未匹配测区`,
-      status: matchedZone ? 'linked' : 'unlinked',
-    })
-  }
-  return outputs
+      status: zone ? 'linked' : 'unlinked',
+    }
+  })
 }
 
 /* ------------------------------------------------------------------ */
-/* 聚合入口 — 全部跨模块数据流                                       */
+/* 原有按模块读取的入口（保留给直接调用的地方）                          */
 /* ------------------------------------------------------------------ */
 
-export const ALL_FLOWS: CrossModuleFlow[] = [
+export const flowZoneControlBind = () => flowZoneControl(listRows('control'))
+export const flowControlLevelingClosure = () => flowControlLeveling(listRows('leveling'))
+export const flowTraverseCalcAdjust = () => flowTraverseCalc(listRows('calc'))
+export const flowControlTransform = () => flowControlTransformFlow(listRows('transform'))
+export const flowBoundaryReviewCheck = () => flowBoundaryReview(listRows('review'))
+export const flowGnssControlAssist = () => flowGnssControl(confirmed('gnss'))
+export const flowMonumentControlBind = () => flowMonumentControl(confirmed('monument'))
+export const flowLevelingCalcClosure = () => flowLevelingCalc(listRows('calc'))
+export const flowDetailSketchLink = () => flowDetailSketch(listRows('sketch'))
+export const flowHandoverZoneBind = () => flowHandoverZone(listRows('handover'))
+
+/* ------------------------------------------------------------------ */
+/* 聚合入口 — 全部跨模块数据流                                          */
+/* ------------------------------------------------------------------ */
+
+type FlowSpec = {
+  id: string
+  name: string
+  consumer: string
+  writer: string
+  description: string
+  run: () => CrossModuleOutput[]
+}
+
+export const ALL_FLOWS: FlowSpec[] = [
   {
     id: 'zone_control_bind',
     name: '测区→控制点关联',
     consumer: 'control',
     writer: 'zone',
     description: '将控制点通过坐标范围与所属测区建立归属关系',
-    outputs: [],
+    run: () => flowZoneControl(listRows('control')),
   },
   {
     id: 'control_leveling_closure',
     name: '控制点→水准高差闭合',
     consumer: 'leveling',
     writer: 'control',
-    description: '水准观测引用控制点坐标，计算平面距离辅助高差闭合检查',
-    outputs: [],
+    description: '水准观测按已受理的观测凭据引用控制点坐标，复核区段、读数与平面距离',
+    run: () => flowControlLeveling(listRows('leveling')),
   },
   {
     id: 'traverse_calc_adjust',
@@ -460,7 +413,7 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'calc',
     writer: 'traverse',
     description: '导线记录的水平角数据累计后参与平差方法选择与闭合精度估算',
-    outputs: [],
+    run: () => flowTraverseCalc(listRows('calc')),
   },
   {
     id: 'control_transform',
@@ -468,7 +421,7 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'transform',
     writer: 'control',
     description: '坐标转换参数在控制点上执行七参数变换后输出目标坐标系结果',
-    outputs: [],
+    run: () => flowControlTransformFlow(listRows('transform')),
   },
   {
     id: 'boundary_review_check',
@@ -476,7 +429,7 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'review',
     writer: 'boundary',
     description: '内业审查核对界址边长与相邻宗地数据，判定界址合法性',
-    outputs: [],
+    run: () => flowBoundaryReview(listRows('review')),
   },
   {
     id: 'gnss_control_assist',
@@ -484,7 +437,7 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'control',
     writer: 'gnss',
     description: 'GNSS定位卫星数量决定精度等级，辅助控制点坐标解算',
-    outputs: [],
+    run: () => flowGnssControl(confirmed('gnss')),
   },
   {
     id: 'monument_control_bind',
@@ -492,15 +445,15 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'control',
     writer: 'monument',
     description: '标石记录将物理标志物与控制点号绑定，提供现场可寻址性',
-    outputs: [],
+    run: () => flowMonumentControl(confirmed('monument')),
   },
   {
     id: 'leveling_calc_closure',
     name: '水准→平差闭合',
     consumer: 'calc',
     writer: 'leveling',
-    description: '水准观测高差值累计后判定闭合误差是否合格',
-    outputs: [],
+    description: '水准观测只以已受理且对本次适用的凭据取得点号、区段与读数，参与闭合判定',
+    run: () => flowLevelingCalc(listRows('calc')),
   },
   {
     id: 'detail_sketch_link',
@@ -508,7 +461,7 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'sketch',
     writer: 'detail',
     description: '碎部点通过连接关系字段映射到外业草图图幅',
-    outputs: [],
+    run: () => flowDetailSketch(listRows('sketch')),
   },
   {
     id: 'handover_zone_bind',
@@ -516,41 +469,50 @@ export const ALL_FLOWS: CrossModuleFlow[] = [
     consumer: 'zone',
     writer: 'handover',
     description: '外业交接记录通过区域名称与测区建立归属关系',
-    outputs: [],
+    run: () => flowHandoverZone(listRows('handover')),
   },
 ]
 
-/** 执行所有跨模块数据流，返回带输出结果的 flows */
-export function executeAllFlows(): CrossModuleFlow[] {
-  const flowFnMap: Record<string, () => CrossModuleOutput[]> = {
-    zone_control_bind: flowZoneControlBind,
-    control_leveling_closure: flowControlLevelingClosure,
-    traverse_calc_adjust: flowTraverseCalcAdjust,
-    control_transform: flowControlTransform,
-    boundary_review_check: flowBoundaryReviewCheck,
-    gnss_control_assist: flowGnssControlAssist,
-    monument_control_bind: flowMonumentControlBind,
-    leveling_calc_closure: flowLevelingCalcClosure,
-    detail_sketch_link: flowDetailSketchLink,
-    handover_zone_bind: flowHandoverZoneBind,
-  }
+/** 已计算过的数据流输出，按 flow.id 复用 */
+export type FlowOutputCache = Partial<Record<string, CrossModuleOutput[]>>
 
-  return ALL_FLOWS.map(flow => ({
-    ...flow,
-    outputs: (flowFnMap[flow.id] || (() => []))(),
-  }))
+function toFlow(flow: FlowSpec, outputs: CrossModuleOutput[]): CrossModuleFlow {
+  return {
+    id: flow.id,
+    name: flow.name,
+    consumer: flow.consumer,
+    writer: flow.writer,
+    description: flow.description,
+    outputs,
+  }
+}
+
+/**
+ * 执行指定模块相关的数据流：只运行消费者或写入者属于该模块的那几组，
+ * 打开一个台账页不会把其它模块的结果全部算出来再丢掉。
+ * 传入 cache 时按数据流复用，重复的部分只算一次。
+ */
+export function executeFlowsFor(key: string, cache: FlowOutputCache = {}): CrossModuleFlow[] {
+  return ALL_FLOWS
+    .filter((flow) => flow.consumer === key || flow.writer === key)
+    .map((flow) => toFlow(flow, (cache[flow.id] ??= flow.run())))
+}
+
+/** 执行所有跨模块数据流，返回带输出结果的 flows */
+export function executeAllFlows(cache: FlowOutputCache = {}): CrossModuleFlow[] {
+  return ALL_FLOWS.map((flow) => toFlow(flow, (cache[flow.id] ??= flow.run())))
 }
 
 /** 获取跨模块数据流总览统计数据 */
 export function crossModuleStats() {
   const flows = executeAllFlows()
-  const allOutputs = flows.flatMap(f => f.outputs)
+  const allOutputs = flows.flatMap((f) => f.outputs)
   return {
     totalFlows: flows.length,
-    linkedFlows: flows.filter(f => f.outputs.some(o => o.status === 'linked')).length,
-    linkedCount: allOutputs.filter(o => o.status === 'linked').length,
-    unlinkedCount: allOutputs.filter(o => o.status === 'unlinked').length,
-    pendingCount: allOutputs.filter(o => o.status === 'pending').length,
+    linkedFlows: flows.filter((f) => f.outputs.some((o) => o.status === 'linked')).length,
+    linkedCount: allOutputs.filter((o) => o.status === 'linked').length,
+    unlinkedCount: allOutputs.filter((o) => o.status === 'unlinked').length,
+    pendingCount: allOutputs.filter((o) => o.status === 'pending').length,
     flows,
   }
 }

@@ -42,6 +42,7 @@
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
           <th>当前状态</th>
+          <th v-if="hasVoucher">观测凭据</th>
           <th>可执行动作</th>
         </tr>
       </thead>
@@ -49,6 +50,10 @@
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
+          <td v-if="hasVoucher" class="voucher-cell" :data-testid="`voucher-${row.id}`">
+            <span class="voucher-state">{{ row['凭据状态'] ?? '未签发' }}</span>
+            <span class="voucher-detail">{{ row['观测凭据'] ?? '尚未记录观测' }}</span>
+          </td>
           <td class="row-actions">
             <button
               v-for="action in meta.actions"
@@ -60,10 +65,46 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'calc'"
+              class="link"
+              type="button"
+              :data-testid="`adjust-${row.id}`"
+              @click="adjust(row)"
+            >
+              执行本轮平差
+            </button>
+            <button
+              v-if="meta.key === 'calc'"
+              class="link"
+              type="button"
+              :data-testid="`review-${row.id}`"
+              @click="reviewVoucher(row)"
+            >
+              核对观测凭据
+            </button>
+            <select
+              v-if="meta.key === 'leveling' && row['凭据状态'] === '待复核'"
+              v-model="substituteRole[row.id]"
+              class="link"
+              :data-testid="`role-${row.id}`"
+            >
+              <option value="起点">替代起点</option>
+              <option value="终点">替代终点</option>
+            </select>
+            <button
+              v-if="meta.key === 'leveling' && row['凭据状态'] === '待复核'"
+              class="link"
+              type="button"
+              :data-testid="`approve-${row.id}`"
+              @click="approveSubstitute(row)"
+            >
+              签认替代点
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + (hasVoucher ? 3 : 2)" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
@@ -134,13 +175,14 @@ import { computed, onMounted, ref } from 'vue'
 import {
   createEntry,
   downloadEntries,
+  executeAdjustment,
+  levelingVoucherDetail,
   listEntries,
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { executeAllFlows } from '@/domain/cross-module'
-import type { CrossModuleFlow } from '@/domain/cross-module'
+import type { CrossModuleFlow, FlowOutputCache } from '@/domain/cross-module'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -153,6 +195,7 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossModule = ref(false)
+const hasVoucher = meta.key === 'leveling' || meta.key === 'calc'
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -171,9 +214,12 @@ const statusSummary = computed(() =>
 
 // ----- 跨模块数据流面板 -----
 const allFlows = ref<CrossModuleFlow[]>([])
+const flowCache: FlowOutputCache = {}
 
-function refreshCrossModule() {
-  allFlows.value = executeAllFlows()
+// 跨模块分析只在展开时按需加载，不展开引算记录时不为它付首屏流量
+async function refreshCrossModule() {
+  const { executeFlowsFor } = await import('@/domain/cross-module')
+  allFlows.value = executeFlowsFor(meta.key, flowCache)
 }
 
 const relevantFlows = computed(() => {
@@ -240,6 +286,47 @@ async function runAction(action: string, row: EntryRow) {
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
+const substituteRole = ref<Record<number, '起点' | '终点'>>({})
+
+async function approveSubstitute(row: EntryRow) {
+  errorMessage.value = ''
+  // 同号起终点的旧观测（如 C4 → C4）需输入替代点号；不同号时按表内选择决定哪一端
+  const pointNo = window.prompt('签认替代控制点：输入点号（如 C4）')
+  if (!pointNo?.trim()) return
+  try {
+    const result = await applyAction(meta.key, Number(row.id), '签认替代点', {
+      pointNo: pointNo.trim(),
+      role: substituteRole.value[row.id] ?? '起点',
+    })
+    if (!result.ok) throw new Error(result.message)
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '签认替代点失败'
+  }
+}
+
+async function adjust(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const result = await executeAdjustment(meta.key, Number(row.id))
+    if (!result.ok) throw new Error(result.message)
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '平差执行失败'
+  }
+}
+
+async function reviewVoucher(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const detail = levelingVoucherDetail(Number(row.id))
+    const item = detail[0]
+    errorMessage.value = item ? String(item['观测凭据'] ?? '') : '没有可复查的观测凭据'
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '读取凭据失败'
   }
 }
 

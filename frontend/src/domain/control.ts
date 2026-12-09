@@ -87,3 +87,13 @@ export function controlZoneName(pointNo: string): string | null {
   }
   return null
 }
+
+/** 某条控制点记录当前是否有效：只有「已确认」的记录才能支撑新提交 */
+export function isControlPointEffective(recordId: number): boolean {
+  return listRows('control').some(r => Number(r.id) === Number(recordId) && r.status === '已确认')
+}
+
+/** 按点号找一条有效控制点记录（已撤回的同一份记录不会被当作有效点） */
+export function effectiveControlByPointNo(pointNo: string): EntryRow | null {
+  return listRows('control').find(r => String(r['点号']) === pointNo && r.status === '已确认') ?? null
+}

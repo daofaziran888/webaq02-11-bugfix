@@ -38,8 +38,23 @@ export {
   handover,
 }
 
-export { executeAllFlows, crossModuleStats, ALL_FLOWS } from './cross-module'
-export type { CrossModuleFlow, CrossModuleOutput } from './cross-module'
+export {
+  executeAllFlows,
+  executeFlowsFor,
+  crossModuleStats,
+  ALL_FLOWS,
+  flowZoneControl,
+  flowControlLeveling,
+  flowTraverseCalc,
+  flowControlTransformFlow,
+  flowBoundaryReview,
+  flowGnssControl,
+  flowMonumentControl,
+  flowLevelingCalc,
+  flowDetailSketch,
+  flowHandoverZone,
+} from './cross-module'
+export type { CrossModuleFlow, CrossModuleOutput, FlowOutputCache } from './cross-module'
 
 const DOMAINS = {
   zone,
